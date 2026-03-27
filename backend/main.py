@@ -103,6 +103,13 @@ async def run(req: RunRequest) -> RunResponse:
     raise HTTPException(status_code=500, detail=f"Unknown session phase: {state.phase!r}")
 
 
+@app.get("/api/session/{session_id}")
+async def get_session_state(session_id: str) -> dict:
+    """Return the current phase and plan for a session (used by on_chat_resume)."""
+    state = await get_session(session_id)
+    return {"phase": state.phase, "plan": state.plan}
+
+
 @app.get("/health")
 async def health():
     return {"status": "ok"}
