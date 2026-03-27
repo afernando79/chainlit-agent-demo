@@ -69,9 +69,9 @@ async def on_message(message: cl.Message):
         action_res = await cl.AskActionMessage(
             content="Review the plan above. How would you like to proceed?",
             actions=[
-                cl.Action(name="proceed", value="proceed", label="✅  Proceed"),
-                cl.Action(name="tweak",   value="tweak",   label="✏️   Tweak"),
-                cl.Action(name="cancel",  value="cancel",  label="❌  Cancel"),
+                cl.Action(name="proceed", payload={"value": "proceed"}, label="✅  Proceed"),
+                cl.Action(name="tweak",   payload={"value": "tweak"},   label="✏️   Tweak"),
+                cl.Action(name="cancel",  payload={"value": "cancel"},  label="❌  Cancel"),
             ],
             timeout=120,
         ).send()
@@ -80,7 +80,7 @@ async def on_message(message: cl.Message):
             await cl.Message(content="No response received — plan timed out.").send()
             return
 
-        choice = action_res["value"]
+        choice = action_res["payload"]["value"]
 
         if choice == "tweak":
             tweak_res = await cl.AskUserMessage(
