@@ -24,12 +24,16 @@ _TIMEOUT = httpx.Timeout(60.0)
 
 async def call_backend(message: str, session_id: str) -> dict:
     async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
-        resp = await client.post(
-            f"{BACKEND_URL}/api/run",
-            json={"message": message, "session_id": session_id},
-        )
-        resp.raise_for_status()
-        return resp.json()
+        try:
+            resp = await client.post(
+                f"{BACKEND_URL}/api/run",
+                json={"message": message, "session_id": session_id},
+            )
+            resp.raise_for_status()
+            return resp.json()
+        except httpx.HTTPStatusError as e:
+            detail = e.response.json().get("detail", str(e))
+            raise RuntimeError(detail) from e
 
 
 # ── Rendering ─────────────────────────────────────────────────────────────────
@@ -84,13 +88,14 @@ async def on_chat_start():
 @cl.on_message
 async def on_message(message: cl.Message):
     session_id = cl.user_session.get("session_id")
-
-    async with cl.Step(name="Agent thinking", type="run") as step:
-        step.input = message.content
-        response = await call_backend(message.content, session_id)
-        step.output = response.get("type", "")
-
-    await _handle_response(response)
+    try:
+        async with cl.Step(name="Agent thinking", type="run") as step:
+            step.input = message.content
+            response = await call_backend(message.content, session_id)
+            step.output = response.get("type", "")
+        await _handle_response(response)
+    except RuntimeError as e:
+        await cl.Message(content=f"⚠️ {e}").send()
 
 
 # ── HITL action callbacks ─────────────────────────────────────────────────────
@@ -106,39 +111,45 @@ async def _dismiss_buttons():
 async def on_proceed(action: cl.Action):
     await _dismiss_buttons()
     session_id = cl.user_session.get("session_id")
-
-    async with cl.Step(name="Executing plan", type="run") as step:
-        step.input = "proceed"
-        response = await call_backend("proceed", session_id)
-        step.output = response.get("type", "")
-
-    await _handle_response(response)
+    try:
+        async with cl.Step(name="Executing plan", type="run") as step:
+            step.input = "proceed"
+            response = await call_backend("proceed", session_id)
+            step.output = response.get("type", "")
+        await _handle_response(response)
+    except RuntimeError as e:
+        await cl.Message(content=f"⚠️ {e}").send()
 
 
 @cl.action_callback("cancel")
 async def on_cancel(action: cl.Action):
     await _dismiss_buttons()
     session_id = cl.user_session.get("session_id")
-    response = await call_backend("cancel", session_id)
-    await _handle_response(response)
+    try:
+        response = await call_backend("cancel", session_id)
+        await _handle_response(response)
+    except RuntimeError as e:
+        await cl.Message(content=f"⚠️ {e}").send()
 
 
 @cl.action_callback("tweak")
 async def on_tweak(action: cl.Action):
     await _dismiss_buttons()
     session_id = cl.user_session.get("session_id")
+    try:
+        tweak_res = await cl.AskUserMessage(
+            content="Describe what you'd like to change in the plan:",
+            timeout=120,
+        ).send()
 
-    tweak_res = await cl.AskUserMessage(
-        content="Describe what you'd like to change in the plan:",
-        timeout=120,
-    ).send()
+        if tweak_res is None:
+            response = await call_backend("cancel", session_id)
+        else:
+            async with cl.Step(name="Revising plan", type="run") as step:
+                step.input = tweak_res["output"]
+                response = await call_backend(f"tweak: {tweak_res['output']}", session_id)
+                step.output = response.get("type", "")
 
-    if tweak_res is None:
-        response = await call_backend("cancel", session_id)
-    else:
-        async with cl.Step(name="Revising plan", type="run") as step:
-            step.input = tweak_res["output"]
-            response = await call_backend(f"tweak: {tweak_res['output']}", session_id)
-            step.output = response.get("type", "")
-
-    await _handle_response(response)
+        await _handle_response(response)
+    except RuntimeError as e:
+        await cl.Message(content=f"⚠️ {e}").send()

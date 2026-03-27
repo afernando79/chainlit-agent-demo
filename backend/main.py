@@ -78,17 +78,12 @@ async def run(req: RunRequest) -> RunResponse:
             await save_session(state)
             return RunResponse(type="result", message=result.message)
 
-        if msg.lower().startswith("tweak:"):
-            tweak = msg[len("tweak:"):].strip()
-            plan = await planner.run(state.plan.get("original_message", msg), tweak=tweak)
-            state.plan = _serialise_plan(plan)
-            await save_session(state)
-            return _plan_response(state.plan)
-
-        raise HTTPException(
-            status_code=400,
-            detail="While awaiting approval, send 'proceed', 'cancel', or 'tweak: <instruction>'.",
-        )
+        # Explicit "tweak: <instruction>" or any other free-text → treat as a revision
+        tweak = msg[len("tweak:"):].strip() if msg.lower().startswith("tweak:") else msg
+        plan = await planner.run(state.plan.get("original_message", msg), tweak=tweak)
+        state.plan = _serialise_plan(plan)
+        await save_session(state)
+        return _plan_response(state.plan)
 
     # ── executing: guard against concurrent requests ─────────────────────────
     if state.phase == "executing":
