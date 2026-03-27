@@ -1,9 +1,12 @@
 """
 HITL Demo — Chainlit thin client.
 
-Renders responses based on response.type; all phase logic lives in the backend.
-Any future frontend (React, CLI, etc.) implements the same contract:
-  send { message, session_id } → render based on type.
+Chainlit 2.x renders action buttons via cl.Message(actions=[...]) +
+@cl.action_callback, not AskActionMessage. This keeps the HITL gate in
+the UI while all phase logic remains in the backend.
+
+Contract with the backend:
+  send { message, session_id } → render based on response.type
 """
 from __future__ import annotations
 
@@ -29,9 +32,9 @@ async def call_backend(message: str, session_id: str) -> dict:
         return resp.json()
 
 
-# ── Rendering helpers ─────────────────────────────────────────────────────────
+# ── Rendering ─────────────────────────────────────────────────────────────────
 
-def _render_plan(response: dict) -> str:
+def _plan_markdown(response: dict) -> str:
     steps = "\n".join(
         f"  {i + 1}. **{s['description']}** `{s['tool']}`"
         for i, s in enumerate(response.get("steps", []))
@@ -39,7 +42,32 @@ def _render_plan(response: dict) -> str:
     return f"### Proposed Plan\n\n{steps}\n\n**Summary:** {response['summary']}"
 
 
-# ── Chainlit handlers ─────────────────────────────────────────────────────────
+async def _show_plan(response: dict):
+    """Render the plan then attach HITL buttons on a separate message."""
+    await cl.Message(content=_plan_markdown(response)).send()
+
+    actions = [
+        cl.Action(name="proceed", payload={"value": "proceed"}, label="✅  Proceed"),
+        cl.Action(name="tweak",   payload={"value": "tweak"},   label="✏️   Tweak"),
+        cl.Action(name="cancel",  payload={"value": "cancel"},  label="❌  Cancel"),
+    ]
+    action_msg = cl.Message(content="How would you like to proceed?", actions=actions)
+    await action_msg.send()
+    # Store so callbacks can remove buttons after a click
+    cl.user_session.set("action_msg", action_msg)
+
+
+async def _handle_response(response: dict):
+    """Route a backend response to the appropriate renderer."""
+    if response["type"] == "plan":
+        await _show_plan(response)
+    else:
+        icons = {"result": "✅", "answer": "💬", "cancelled": "🚫"}
+        icon = icons.get(response["type"], "")
+        await cl.Message(content=f"{icon} {response['message']}").send()
+
+
+# ── Chat lifecycle ────────────────────────────────────────────────────────────
 
 @cl.on_chat_start
 async def on_chat_start():
@@ -62,44 +90,55 @@ async def on_message(message: cl.Message):
         response = await call_backend(message.content, session_id)
         step.output = response.get("type", "")
 
-    # ── Plan loop: repeat until the user proceeds or cancels ─────────────────
-    while response["type"] == "plan":
-        await cl.Message(content=_render_plan(response)).send()
+    await _handle_response(response)
 
-        action_res = await cl.AskActionMessage(
-            content="Review the plan above. How would you like to proceed?",
-            actions=[
-                cl.Action(name="proceed", payload={"value": "proceed"}, label="✅  Proceed"),
-                cl.Action(name="tweak",   payload={"value": "tweak"},   label="✏️   Tweak"),
-                cl.Action(name="cancel",  payload={"value": "cancel"},  label="❌  Cancel"),
-            ],
-            timeout=120,
-        ).send()
 
-        if action_res is None:
-            await cl.Message(content="No response received — plan timed out.").send()
-            return
+# ── HITL action callbacks ─────────────────────────────────────────────────────
 
-        choice = action_res["payload"]["value"]
+async def _dismiss_buttons():
+    action_msg: cl.Message | None = cl.user_session.get("action_msg")
+    if action_msg:
+        await action_msg.remove_actions()
+        cl.user_session.set("action_msg", None)
 
-        if choice == "tweak":
-            tweak_res = await cl.AskUserMessage(
-                content="Describe what you'd like to change in the plan:",
-                timeout=120,
-            ).send()
-            if tweak_res is None:
-                await cl.Message(content="No instruction received — cancelling.").send()
-                return
-            next_msg = f"tweak: {tweak_res['output']}"
-        else:
-            next_msg = choice  # "proceed" or "cancel"
 
-        async with cl.Step(name="Agent thinking", type="run") as step:
-            step.input = next_msg
-            response = await call_backend(next_msg, session_id)
+@cl.action_callback("proceed")
+async def on_proceed(action: cl.Action):
+    await _dismiss_buttons()
+    session_id = cl.user_session.get("session_id")
+
+    async with cl.Step(name="Executing plan", type="run") as step:
+        step.input = "proceed"
+        response = await call_backend("proceed", session_id)
+        step.output = response.get("type", "")
+
+    await _handle_response(response)
+
+
+@cl.action_callback("cancel")
+async def on_cancel(action: cl.Action):
+    await _dismiss_buttons()
+    session_id = cl.user_session.get("session_id")
+    response = await call_backend("cancel", session_id)
+    await _handle_response(response)
+
+
+@cl.action_callback("tweak")
+async def on_tweak(action: cl.Action):
+    await _dismiss_buttons()
+    session_id = cl.user_session.get("session_id")
+
+    tweak_res = await cl.AskUserMessage(
+        content="Describe what you'd like to change in the plan:",
+        timeout=120,
+    ).send()
+
+    if tweak_res is None:
+        response = await call_backend("cancel", session_id)
+    else:
+        async with cl.Step(name="Revising plan", type="run") as step:
+            step.input = tweak_res["output"]
+            response = await call_backend(f"tweak: {tweak_res['output']}", session_id)
             step.output = response.get("type", "")
 
-    # ── Render terminal response ──────────────────────────────────────────────
-    icons = {"result": "✅", "answer": "💬", "cancelled": "🚫"}
-    icon = icons.get(response["type"], "")
-    await cl.Message(content=f"{icon} {response['message']}").send()
+    await _handle_response(response)
