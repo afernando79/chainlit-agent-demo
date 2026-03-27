@@ -1,12 +1,11 @@
 """
 HITL Demo — Chainlit thin client.
 
-Chainlit 2.x renders action buttons via cl.Message(actions=[...]) +
-@cl.action_callback, not AskActionMessage. This keeps the HITL gate in
-the UI while all phase logic remains in the backend.
+Action buttons require an active AskActionMessage waiting state to render
+in the Chainlit 2.x UI (confirmed from the frontend JS bundle). Regular
+cl.Message(actions=[...]) sends actions to state but never renders them.
 
-Contract with the backend:
-  send { message, session_id } → render based on response.type
+AskActionMessage + payload= (Chainlit 2.x API) is the correct pattern.
 """
 from __future__ import annotations
 
@@ -46,32 +45,7 @@ def _plan_markdown(response: dict) -> str:
     return f"### Proposed Plan\n\n{steps}\n\n**Summary:** {response['summary']}"
 
 
-async def _show_plan(response: dict):
-    """Render the plan then attach HITL buttons on a separate message."""
-    await cl.Message(content=_plan_markdown(response)).send()
-
-    actions = [
-        cl.Action(name="proceed", payload={"value": "proceed"}, label="✅  Proceed"),
-        cl.Action(name="tweak",   payload={"value": "tweak"},   label="✏️   Tweak"),
-        cl.Action(name="cancel",  payload={"value": "cancel"},  label="❌  Cancel"),
-    ]
-    action_msg = cl.Message(content="How would you like to proceed?", actions=actions)
-    await action_msg.send()
-    # Store so callbacks can remove buttons after a click
-    cl.user_session.set("action_msg", action_msg)
-
-
-async def _handle_response(response: dict):
-    """Route a backend response to the appropriate renderer."""
-    if response["type"] == "plan":
-        await _show_plan(response)
-    else:
-        icons = {"result": "✅", "answer": "💬", "cancelled": "🚫"}
-        icon = icons.get(response["type"], "")
-        await cl.Message(content=f"{icon} {response['message']}").send()
-
-
-# ── Chat lifecycle ────────────────────────────────────────────────────────────
+# ── Chainlit handlers ─────────────────────────────────────────────────────────
 
 @cl.on_chat_start
 async def on_chat_start():
@@ -93,63 +67,48 @@ async def on_message(message: cl.Message):
             step.input = message.content
             response = await call_backend(message.content, session_id)
             step.output = response.get("type", "")
-        await _handle_response(response)
-    except RuntimeError as e:
-        await cl.Message(content=f"⚠️ {e}").send()
 
+        # ── HITL loop: keep asking until the user proceeds or cancels ─────────
+        while response["type"] == "plan":
+            await cl.Message(content=_plan_markdown(response)).send()
 
-# ── HITL action callbacks ─────────────────────────────────────────────────────
+            action_res = await cl.AskActionMessage(
+                content="How would you like to proceed?",
+                actions=[
+                    cl.Action(name="proceed", payload={"value": "proceed"}, label="✅  Proceed"),
+                    cl.Action(name="tweak",   payload={"value": "tweak"},   label="✏️   Tweak"),
+                    cl.Action(name="cancel",  payload={"value": "cancel"},  label="❌  Cancel"),
+                ],
+                timeout=120,
+            ).send()
 
-async def _dismiss_buttons():
-    action_msg: cl.Message | None = cl.user_session.get("action_msg")
-    if action_msg:
-        await action_msg.remove_actions()
-        cl.user_session.set("action_msg", None)
+            if action_res is None:
+                await cl.Message(content="No response received — plan timed out.").send()
+                return
 
+            choice = action_res["payload"]["value"]
 
-@cl.action_callback("proceed")
-async def on_proceed(action: cl.Action):
-    await _dismiss_buttons()
-    session_id = cl.user_session.get("session_id")
-    try:
-        async with cl.Step(name="Executing plan", type="run") as step:
-            step.input = "proceed"
-            response = await call_backend("proceed", session_id)
-            step.output = response.get("type", "")
-        await _handle_response(response)
-    except RuntimeError as e:
-        await cl.Message(content=f"⚠️ {e}").send()
+            if choice == "tweak":
+                tweak_res = await cl.AskUserMessage(
+                    content="Describe what you'd like to change in the plan:",
+                    timeout=120,
+                ).send()
+                if tweak_res is None:
+                    await cl.Message(content="No instruction received — cancelling.").send()
+                    return
+                next_msg = f"tweak: {tweak_res['output']}"
+            else:
+                next_msg = choice   # "proceed" or "cancel"
 
-
-@cl.action_callback("cancel")
-async def on_cancel(action: cl.Action):
-    await _dismiss_buttons()
-    session_id = cl.user_session.get("session_id")
-    try:
-        response = await call_backend("cancel", session_id)
-        await _handle_response(response)
-    except RuntimeError as e:
-        await cl.Message(content=f"⚠️ {e}").send()
-
-
-@cl.action_callback("tweak")
-async def on_tweak(action: cl.Action):
-    await _dismiss_buttons()
-    session_id = cl.user_session.get("session_id")
-    try:
-        tweak_res = await cl.AskUserMessage(
-            content="Describe what you'd like to change in the plan:",
-            timeout=120,
-        ).send()
-
-        if tweak_res is None:
-            response = await call_backend("cancel", session_id)
-        else:
-            async with cl.Step(name="Revising plan", type="run") as step:
-                step.input = tweak_res["output"]
-                response = await call_backend(f"tweak: {tweak_res['output']}", session_id)
+            async with cl.Step(name="Agent thinking", type="run") as step:
+                step.input = next_msg
+                response = await call_backend(next_msg, session_id)
                 step.output = response.get("type", "")
 
-        await _handle_response(response)
+        # ── Terminal response ─────────────────────────────────────────────────
+        icons = {"result": "✅", "answer": "💬", "cancelled": "🚫"}
+        icon = icons.get(response["type"], "")
+        await cl.Message(content=f"{icon} {response['message']}").send()
+
     except RuntimeError as e:
         await cl.Message(content=f"⚠️ {e}").send()
